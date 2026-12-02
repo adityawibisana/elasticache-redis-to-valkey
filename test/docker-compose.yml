@@ -1,0 +1,48 @@
+# Local test rig: old Redis 7.2 (source) -> 3-node Valkey 8 cluster (target, like ElastiCache Serverless).
+#   docker compose -f test/docker-compose.yml up -d --build
+#   docker compose -f test/docker-compose.yml run --rm seed
+#   open http://localhost:8080  (any user, password "admin")
+name: redis-migrator-test
+
+x-valkey: &valkey
+  image: valkey/valkey:8
+  command: >
+    sh -c 'exec valkey-server --port 7000 --cluster-enabled yes --cluster-config-file nodes.conf
+    --cluster-announce-hostname "$$(hostname)" --cluster-preferred-endpoint-type hostname
+    --appendonly no --save ""'
+
+services:
+  redis-src:
+    image: redis:7.2
+    command: redis-server --requirepass srcpass --enable-debug-command yes --save ""
+
+  valkey1: { <<: *valkey, hostname: valkey1 }
+  valkey2: { <<: *valkey, hostname: valkey2 }
+  valkey3: { <<: *valkey, hostname: valkey3 }
+
+  valkey-init:
+    image: valkey/valkey:8
+    depends_on: [valkey1, valkey2, valkey3]
+    restart: "no"
+    command: >
+      sh -c "sleep 2 && valkey-cli -h valkey1 -p 7000 cluster info | grep -q 'cluster_state:ok' ||
+             valkey-cli --cluster create valkey1:7000 valkey2:7000 valkey3:7000 --cluster-replicas 0 --cluster-yes"
+
+  migrator:
+    build: ..
+    depends_on: [redis-src, valkey-init]
+    ports: ["8080:8080"]
+    environment:
+      REDIS_HOST: redis-src
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: srcpass
+      REDIS_TLS_ENABLED: "false"
+      VALLKEY: redis://valkey1:7000
+      ADMIN_PASSWORD: admin
+
+  seed:
+    image: redis:7.2
+    profiles: [tools]
+    depends_on: [redis-src]
+    volumes: ["./seed.sh:/seed.sh:ro"]
+    entrypoint: ["sh", "/seed.sh"]

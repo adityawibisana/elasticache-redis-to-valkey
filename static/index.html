@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis → Valkey migrator</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #667085; --line: #e3e6eb;
+    --ok: #12805c; --bad: #c0362c; --warn: #a86400; --accent: #2b59c3; --bar: #e8ecf3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e6e9ef; --muted: #98a2b3; --line: #2c3340;
+      --ok: #3fbf8f; --bad: #f0675b; --warn: #e0a440; --accent: #7aa2ff; --bar: #2a3140;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .ep { border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .ep .name { font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+  .ep .addr { color: var(--muted); font-size: 13px; word-break: break-all; margin: 2px 0 8px; }
+  .pill { font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 99px; color: #fff; white-space: nowrap; }
+  .pill.ok { background: var(--ok); } .pill.bad { background: var(--bad); } .pill.wait { background: var(--muted); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+  dt { color: var(--muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .err { color: var(--bad); font-size: 13px; word-break: break-word; }
+  .warn { color: var(--warn); font-size: 13px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 7px; border: 1px solid var(--line);
+           background: var(--card); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .spacer { flex: 1; }
+  .bar { height: 14px; background: var(--bar); border-radius: 99px; overflow: hidden; margin: 14px 0 6px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+  .bar.done > div { background: var(--ok); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 12px; }
+  .stat { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .l { font-size: 12px; color: var(--muted); }
+  .msg { margin: 8px 0 0; }
+  .state { font-weight: 700; text-transform: uppercase; font-size: 12px; letter-spacing: .05em; }
+  ul.errors { margin: 0; padding-left: 18px; font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--bad); }
+  ul.errors li { word-break: break-all; }
+  .muted { color: var(--muted); font-size: 13px; }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Redis → Valkey migrator</h1>
+  <p class="sub">Copies every key from the old Redis to Valkey. You can stop it, restart the container, and resume.</p>
+
+  <section class="card">
+    <div class="row">
+      <h2 style="margin:0">Connections</h2>
+      <span class="spacer"></span>
+      <span class="muted" id="checked"></span>
+      <button id="recheck">Recheck</button>
+    </div>
+    <div class="grid" id="eps" style="margin-top:12px"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <h2 style="margin:0">Migration</h2>
+      <span class="state" id="state"></span>
+      <span class="spacer"></span>
+      <button class="primary" id="start">Start migration</button>
+      <button id="stop">Stop</button>
+      <button class="danger" id="reset">Reset</button>
+    </div>
+    <div class="bar" id="bar"><div></div></div>
+    <div class="row muted"><span id="pct">0%</span><span class="spacer"></span><span id="eta"></span></div>
+    <p class="msg" id="msg"></p>
+    <p class="warn" id="throttle"></p>
+    <div class="stats" id="stats"></div>
+    <p class="muted" id="settings" style="margin-top:12px"></p>
+  </section>
+
+  <section class="card" id="errcard" hidden>
+    <h2>Last errors</h2>
+    <ul class="errors" id="errors"></ul>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// Build API URLs from origin + path, so a URL with user:pass@ in it still works.
+const api = (p) => location.origin + location.pathname.replace(/[^/]*$/, "") + p;
+const fmt = (n) => (n ?? 0).toLocaleString();
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function bytes(b) {
+  if (!b) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return b.toFixed(i ? 1 : 0) + " " + u[i];
+}
+function dur(s) {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return (h ? h + "h " : "") + (h || m ? m + "m " : "") + x + "s";
+}
+
+function renderEndpoints(list) {
+  if (!list) { $("eps").innerHTML = '<p class="muted">Checking…</p>'; return; }
+  $("eps").innerHTML = list.map((e) => `
+    <div class="ep">
+      <div class="name">${esc(e.name)} <span class="pill ${e.ok ? "ok" : "bad"}">${e.ok ? "CONNECTED" : "FAILED"}</span></div>
+      <div class="addr">${esc(e.endpoint)}</div>
+      ${e.ok ? `<dl>
+        <dt>Version</dt><dd>${esc(e.version ?? "unknown (INFO blocked)")}</dd>
+        <dt>Mode</dt><dd>${e.cluster ? "cluster" + (e.nodes ? ` (${e.nodes} primaries)` : "") : "single"}</dd>
+        <dt>Keys</dt><dd>${e.keys == null ? "?" : fmt(e.keys)}</dd>
+        <dt>Ping</dt><dd>${e.latency_ms?.toFixed(1)} ms</dd>
+      </dl>` : `<div class="err">${esc(e.error)}</div>`}
+      ${(e.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("")}
+    </div>`).join("");
+}
+
+async function recheck() {
+  $("recheck").disabled = true;
+  renderEndpoints(null);
+  try {
+    const r = await fetch(api("api/check"), { method: "POST" });
+    renderEndpoints(await r.json());
+    $("checked").textContent = "checked " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("eps").innerHTML = `<p class="err">${esc(e)}</p>`;
+  }
+  $("recheck").disabled = false;
+}
+
+function renderMigration(d) {
+  const m = d.migration, running = d.running;
+  $("state").textContent = m.state;
+  $("state").style.color = { done: "var(--ok)", error: "var(--bad)", running: "var(--accent)" }[m.state] || "var(--muted)";
+  $("msg").textContent = m.message;
+  $("throttle").textContent = m.throttle || "";
+
+  const pct = m.state === "done" ? 100 : m.total_keys ? Math.min(99.9, (m.scanned / m.total_keys) * 100) : 0;
+  $("bar").querySelector("div").style.width = pct + "%";
+  $("bar").classList.toggle("done", m.state === "done");
+  $("pct").textContent = `${pct.toFixed(1)}%  ·  ${fmt(m.scanned)} of ~${fmt(m.total_keys)} keys`;
+  $("eta").textContent = running && m.eta_secs ? "about " + dur(m.eta_secs) + " left" : "";
+
+  const stats = [
+    ["Copied", fmt(m.copied)], ["Skipped (expired)", fmt(m.skipped)], ["Failed", fmt(m.failed)],
+    ["Data copied", bytes(m.bytes)], ["Speed", running ? `${fmt(Math.round(m.keys_per_sec))} keys/s` : "–"],
+    ["Throughput", running ? `${m.mb_per_sec.toFixed(2)} MB/s` : "–"], ["Time running", dur(m.run_secs) || "0s"],
+    ["Copy method", m.mode],
+  ];
+  $("stats").innerHTML = stats.map(([l, v]) => `<div class="stat"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+
+  const s = d.settings;
+  $("settings").textContent =
+    `Limits: ${s.max_mb_per_sec || "unlimited"} MB/s · ${s.batch_mb} MB in flight · ${s.concurrency} keys in parallel · ` +
+    `SCAN COUNT ${s.scan_count} · keys over ${s.big_key_mb} MB copied in chunks` +
+    (m.nodes.length > 1 ? ` · ${m.nodes.filter((n) => n.done).length}/${m.nodes.length} source nodes done` : "");
+
+  const canResume = m.state === "stopped" || m.state === "error";
+  $("start").textContent = canResume ? "Resume" : "Start migration";
+  $("start").disabled = running || m.state === "done";
+  $("stop").disabled = !running || m.state === "stopping";
+  $("reset").disabled = running;
+
+  $("errcard").hidden = !m.errors.length;
+  $("errors").innerHTML = m.errors.slice().reverse().map((e) => `<li>${esc(e)}</li>`).join("");
+
+  if (d.connections && !$("eps").children.length) renderEndpoints(d.connections);
+}
+
+async function poll() {
+  try {
+    const r = await fetch(api("api/status"));
+    if (r.ok) renderMigration(await r.json());
+  } catch (_) { /* server restarting; try again */ }
+  setTimeout(poll, 1000);
+}
+
+async function act(path, confirmText) {
+  if (confirmText && !confirm(confirmText)) return;
+  const r = await fetch(api("api/migrate/" + path), { method: "POST" });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    alert(j.error || r.statusText);
+  }
+}
+
+$("recheck").onclick = recheck;
+$("start").onclick = () => act("start");
+$("stop").onclick = () => act("stop");
+$("reset").onclick = () => act("reset",
+  "Reset forgets all progress. The next Start copies every key again (keys already in Valkey are overwritten). Continue?");
+
+recheck();
+poll();
+</script>
+</body>
+</html>
